@@ -37,6 +37,14 @@ const randStr = (len, chars = "abcdefghijklmnopqrstuvwxyz0123456789") => {
   return out;
 };
 
+const buatPasswordInternal = () => {
+  const upper = randStr(2, "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+  const lower = randStr(5, "abcdefghijklmnopqrstuvwxyz");
+  const digits = randStr(3, "0123456789");
+  const sym = randStr(2, "!@#$%*");
+  return `${upper}${lower}${digits}${sym}`;
+};
+
 function findField(obj, keys) {
   if (!obj) return null;
   if (Array.isArray(obj)) {
@@ -168,6 +176,7 @@ async function tungguOtpGuerrilla(sidToken, maxWaitMs = OTP_MAX_WAIT_MS, interva
 
 async function daftarSatuAkun(index, prefix, targetCode, env) {
   const displayName = `${prefix}-${randStr(6)}`;
+  const generatedPassword = buatPasswordInternal();
   const deviceToken = env.HUBITOS_DEVICE_TOKEN || DEFAULT_DEVICE_TOKEN;
   const fallbackToken = env.HUBITOS_FALLBACK_TOKEN || DEFAULT_FALLBACK_TOKEN;
 
@@ -285,9 +294,10 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
     };
   }
 
-  // 5. RegisterWithEmail (tanpa field password di JSON payload)
+  // 5. RegisterWithEmail (password dikirim ke Hubitos agar lolos min_length 8)
   const regPayload = {
     registrationTicket: ticket,
+    password: generatedPassword,
     displayName,
     ...(inviteToken ? { referralContextToken: inviteToken } : {}),
   };
