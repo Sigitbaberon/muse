@@ -1,12 +1,22 @@
 const AUTH_BASE = "https://api.hubitos.ai/hubitos.api.v1.AuthService";
 const REF_SVC_BASE = "https://api.hubitos.ai/hubitos.api.v1.ReferralService";
-const MAILTM_BASE = "https://api.mail.tm";
+
+const MAIL_PROVIDERS = [
+  "https://api.mail.gw",
+  "https://api.mail.tm",
+];
 
 const FREE_LOCKED_COUNT = 10;
 const JEDA_ANTAR_AKUN_MS = 2000;
 const OTP_MAX_WAIT_MS = 20000;
 const OTP_INTERVAL_MS = 2000;
 const FETCH_TIMEOUT_MS = 8000;
+
+const DEFAULT_DEVICE_TOKEN =
+  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodWJpdG9zIiwic3ViIjoiMjEyOTYwOTQ2NDYwNzY3ODQ2NCIsImF1ZCI6WyJodWJpdG9zLWRldmljZSJdLCJleHAiOjE4MjgxMDk0MzcsIm5iZiI6MTc5NjU3MzQzNywiaWF0IjoxNzk2NTczNDM3fQ._fRuNgpLV2GpfXrkLLdC9kqxKgVFJCPYIHAh_RMi1Mc";
+
+const DEFAULT_FALLBACK_TOKEN =
+  "DSlRSb7CqIb3SlHD8nJVq9jQ6lFpN1QbHkEXvmuPAIM";
 
 const BASE_HEADERS = {
   "User-Agent": "Mozilla/5.0 (Android 15; Mobile; rv:160.0) Gecko/160.0 Firefox/160.0",
@@ -83,72 +93,111 @@ async function fetchWithRetry(url, options = {}, maxRetry = 2, baseDelayMs = 120
   }
 }
 
-async function buatMailTm() {
+async function cobaBuatInboxDiProvider(mailBase) {
   const secretKey = `${randStr(12)}_${randStr(8)}`;
-  let lastInfo = null;
-
-  for (let i = 1; i <= 3; i++) {
-    const res = await fetchWithRetry(
-      `${MAILTM_BASE}/domains`,
-      {
-        headers: {
-          "Accept": "application/json",
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        },
+  const domRes = await fetchWithRetry(
+    `${mailBase}/domains`,
+    {
+      headers: {
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
       },
-      1,
-      1000,
-      6000
-    );
-    lastInfo = res;
-    const list = Array.isArray(res.data) ? res.data : res.data?.["hydra:member"];
-    if (res.status === 200 && Array.isArray(list) && list.length > 0) {
-      const domain = list[0].domain;
-      if (domain) {
-        for (let attempt = 1; attempt <= 4; attempt++) {
-          const username = randStr(10);
-          const email = `${username}@${domain}`;
+    },
+    1,
+    800,
+    6000
+  );
 
-          const acc = await fetchWithRetry(
-            `${MAILTM_BASE}/accounts`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json", Accept: "application/json" },
-              body: JSON.stringify({ address: email, secret: secretKey }),
-            },
-            1,
-            1000,
-            7000
-          );
-
-          if (acc.status === 200 || acc.status === 201) {
-            await sleep(400);
-            const tok = await fetchWithRetry(
-              `${MAILTM_BASE}/token`,
-              {
-                method: "POST",
-                headers: { "Content-Type": "application/json", Accept: "application/json" },
-                body: JSON.stringify({ address: email, secret: secretKey }),
-              },
-              2,
-              800,
-              7000
-            );
-            const token = tok.data?.token;
-            if (tok.status === 200 && token) {
-              return { email, username, mailToken: token };
-            }
-          }
-
-          await sleep(acc.status === 429 ? 2500 : 1000 * attempt);
-        }
-        throw new Error("Gagal membuat akun Mail.tm setelah beberapa percobaan");
-      }
-    }
-    await sleep(1000 * i);
+  const list = Array.isArray(domRes.data) ? domRes.data : domRes.data?.["hydra:member"];
+  if (domRes.status !== 200 || !Array.isArray(list) || list.length === 0 || !list[0]?.domain) {
+    return {
+      ok: false,
+      provider: mailBase,
+      stage: "domains",
+      status: domRes.status,
+      detail: domRes.data,
+    };
   }
 
-  throw new Error(`Gagal mengambil domain Mail.tm (${JSON.stringify(lastInfo)})`);
+  const domain = list[0].domain;
+  let lastAcc = null;
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const username = randStr(10);
+    const email = `${username}@${domain}`;
+
+    const acc = await fetchWithRetry(
+      `${mailBase}/accounts`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ address: email, secret: secretKey }),
+      },
+      1,
+      800,
+      7000
+    );
+    lastAcc = acc;
+
+    if (acc.status === 200 || acc.status === 201) {
+      await sleep(400);
+      const tok = await fetchWithRetry(
+        `${mailBase}/token`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ address: email, secret: secretKey }),
+        },
+        2,
+        800,
+        7000
+      );
+      const token = tok.data?.token;
+      if (tok.status === 200 && token) {
+        return {
+          ok: true,
+          mailBase,
+          email,
+          username,
+          mailToken: token,
+        };
+      }
+      return {
+        ok: false,
+        provider: mailBase,
+        stage: "token",
+        status: tok.status,
+        detail: tok.data,
+      };
+    }
+
+    await sleep(acc.status === 429 ? 2000 : 800 * attempt);
+  }
+
+  return {
+    ok: false,
+    provider: mailBase,
+    stage: "accounts",
+    status: lastAcc?.status ?? 0,
+    detail: lastAcc?.data ?? null,
+  };
+}
+
+async function buatInboxSementara(env) {
+  const providers = env.MAIL_API_BASE
+    ? [env.MAIL_API_BASE.replace(/\/+$/, ""), ...MAIL_PROVIDERS]
+    : MAIL_PROVIDERS;
+
+  const uniqueProviders = [...new Set(providers)];
+  const logs = [];
+
+  for (const base of uniqueProviders) {
+    const res = await cobaBuatInboxDiProvider(base);
+    if (res.ok) return res;
+    logs.push(res);
+  }
+
+  throw new Error(`Gagal membuat inbox sementara: ${JSON.stringify(logs)}`);
 }
 
 function ekstrakKodeOtp(text) {
@@ -159,19 +208,31 @@ function ekstrakKodeOtp(text) {
   return standalone ? standalone[1] : null;
 }
 
-async function tungguOtpMailTm(mailToken, maxWaitMs = OTP_MAX_WAIT_MS, intervalMs = OTP_INTERVAL_MS) {
+async function tungguOtpInbox(mailBase, mailToken, maxWaitMs = OTP_MAX_WAIT_MS, intervalMs = OTP_INTERVAL_MS) {
   const start = Date.now();
   while (Date.now() - start < maxWaitMs) {
     await sleep(intervalMs);
-    const listRes = await fetchWithRetry(`${MAILTM_BASE}/messages`, {
-      headers: { Authorization: `Bearer ${mailToken}`, Accept: "application/json" },
-    }, 1, 800, 6000);
+    const listRes = await fetchWithRetry(
+      `${mailBase}/messages`,
+      {
+        headers: { Authorization: `Bearer ${mailToken}`, Accept: "application/json" },
+      },
+      1,
+      800,
+      6000
+    );
     const msgs = Array.isArray(listRes.data) ? listRes.data : listRes.data?.["hydra:member"];
     if (listRes.status === 200 && Array.isArray(msgs) && msgs.length > 0) {
       const msgId = msgs[0].id;
-      const detailRes = await fetchWithRetry(`${MAILTM_BASE}/messages/${msgId}`, {
-        headers: { Authorization: `Bearer ${mailToken}`, Accept: "application/json" },
-      }, 1, 800, 6000);
+      const detailRes = await fetchWithRetry(
+        `${mailBase}/messages/${msgId}`,
+        {
+          headers: { Authorization: `Bearer ${mailToken}`, Accept: "application/json" },
+        },
+        1,
+        800,
+        6000
+      );
       if (detailRes.status === 200 && detailRes.data) {
         const htmlArr = Array.isArray(detailRes.data.html)
           ? detailRes.data.html.join(" ")
@@ -187,22 +248,30 @@ async function tungguOtpMailTm(mailToken, maxWaitMs = OTP_MAX_WAIT_MS, intervalM
 
 async function daftarSatuAkun(index, prefix, targetCode, env) {
   const displayName = `${prefix}-${randStr(6)}`;
-  const deviceToken = env.HUBITOS_DEVICE_TOKEN || "";
-  const fallbackToken = env.HUBITOS_FALLBACK_TOKEN || "";
+  const deviceToken = env.HUBITOS_DEVICE_TOKEN || DEFAULT_DEVICE_TOKEN;
+  const fallbackToken = env.HUBITOS_FALLBACK_TOKEN || DEFAULT_FALLBACK_TOKEN;
 
-  const mail = await buatMailTm();
+  const mail = await buatInboxSementara(env);
 
   const headers = {
     ...BASE_HEADERS,
     ...(deviceToken ? { "x-device-token": deviceToken } : {}),
   };
 
-  await fetchWithRetry(`${AUTH_BASE}/ListOAuthProviders`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({}),
-  }, 1, 800, 6000);
+  // 1. ListOAuthProviders
+  await fetchWithRetry(
+    `${AUTH_BASE}/ListOAuthProviders`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({}),
+    },
+    1,
+    800,
+    6000
+  );
 
+  // 2. CaptureReferral menggunakan kode dari JSON ("code")
   let inviteToken = null;
   if (targetCode) {
     const refRes = await fetchWithRetry(
@@ -227,11 +296,18 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
     inviteToken = fallbackToken;
   }
 
-  const startRes = await fetchWithRetry(`${AUTH_BASE}/StartEmailRegistration`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ email: mail.email }),
-  }, 1, 800, 7000);
+  // 3. StartEmailRegistration
+  const startRes = await fetchWithRetry(
+    `${AUTH_BASE}/StartEmailRegistration`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ email: mail.email }),
+    },
+    1,
+    800,
+    7000
+  );
 
   if (startRes.status !== 200) {
     return {
@@ -245,7 +321,8 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
     };
   }
 
-  const code = await tungguOtpMailTm(mail.mailToken);
+  // 4. Tunggu OTP & VerifyEmailRegistration
+  const code = await tungguOtpInbox(mail.mailBase, mail.mailToken);
   if (!code) {
     return {
       index,
@@ -257,11 +334,17 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
     };
   }
 
-  const verifyRes = await fetchWithRetry(`${AUTH_BASE}/VerifyEmailRegistration`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ email: mail.email, code }),
-  }, 1, 800, 7000);
+  const verifyRes = await fetchWithRetry(
+    `${AUTH_BASE}/VerifyEmailRegistration`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ email: mail.email, code }),
+    },
+    1,
+    800,
+    7000
+  );
 
   const ticket = findField(verifyRes.data, [
     "registrationTicket",
@@ -282,17 +365,24 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
     };
   }
 
+  // 5. RegisterWithEmail (tanpa field password di JSON payload)
   const regPayload = {
     registrationTicket: ticket,
     displayName,
     ...(inviteToken ? { referralContextToken: inviteToken } : {}),
   };
 
-  const regRes = await fetchWithRetry(`${AUTH_BASE}/RegisterWithEmail`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(regPayload),
-  }, 1, 800, 7000);
+  const regRes = await fetchWithRetry(
+    `${AUTH_BASE}/RegisterWithEmail`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(regPayload),
+    },
+    1,
+    800,
+    7000
+  );
 
   return {
     index,
