@@ -3,7 +3,10 @@ const REF_SVC_BASE = "https://api.hubitos.ai/hubitos.api.v1.ReferralService";
 const MAILTM_BASE = "https://api.mail.tm";
 
 const FREE_LOCKED_COUNT = 10;
-const JEDA_ANTAR_AKUN_MS = 12000;
+const JEDA_ANTAR_AKUN_MS = 2000;
+const OTP_MAX_WAIT_MS = 20000;
+const OTP_INTERVAL_MS = 2000;
+const FETCH_TIMEOUT_MS = 8000;
 
 const BASE_HEADERS = {
   "User-Agent": "Mozilla/5.0 (Android 15; Mobile; rv:160.0) Gecko/160.0 Firefox/160.0",
@@ -49,15 +52,18 @@ function findField(obj, keys) {
   return null;
 }
 
-async function fetchWithRetry(url, options = {}, maxRetry = 3, baseDelayMs = 5000) {
+async function fetchWithRetry(url, options = {}, maxRetry = 2, baseDelayMs = 1200, timeoutMs = FETCH_TIMEOUT_MS) {
   for (let attempt = 1; attempt <= maxRetry; attempt++) {
     try {
-      const res = await fetch(url, options);
+      const res = await fetch(url, {
+        ...options,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
       if (res.status === 429 && attempt < maxRetry) {
         const retryAfter = Number(res.headers.get("Retry-After"));
         const waitMs = Number.isFinite(retryAfter) && retryAfter > 0
-          ? Math.max(15000, retryAfter * 1000)
-          : baseDelayMs * attempt * 2;
+          ? Math.min(6000, retryAfter * 1000)
+          : baseDelayMs * attempt;
         await sleep(waitMs);
         continue;
       }
@@ -71,35 +77,30 @@ async function fetchWithRetry(url, options = {}, maxRetry = 3, baseDelayMs = 500
       if (attempt < maxRetry) {
         await sleep(baseDelayMs * attempt);
       } else {
-        return { status: 0, data: { error: String(err) } };
+        return { status: 0, data: { error: String(err), url } };
       }
     }
   }
-}
-
-function statusOrDelay(status, attempt) {
-  if (status === 429) return Math.min(60000, 10000 * attempt);
-  return 4000 * attempt;
 }
 
 async function buatMailTm() {
   const secretKey = `${randStr(12)}_${randStr(8)}`;
   let domain = null;
 
-  for (let i = 1; i <= 8; i++) {
+  for (let i = 1; i <= 3; i++) {
     const { status, data } = await fetchWithRetry(`${MAILTM_BASE}/domains`, {
       headers: { Accept: "application/json" },
-    });
+    }, 1, 1000, 6000);
     const list = Array.isArray(data) ? data : data?.["hydra:member"];
     if (status === 200 && Array.isArray(list) && list.length > 0) {
       domain = list[0].domain;
       break;
     }
-    await sleep(4000 * i);
+    await sleep(1000 * i);
   }
   if (!domain) throw new Error("Gagal mengambil domain Mail.tm");
 
-  for (let attempt = 1; attempt <= 12; attempt++) {
+  for (let attempt = 1; attempt <= 4; attempt++) {
     const username = randStr(10);
     const email = `${username}@${domain}`;
 
@@ -107,45 +108,55 @@ async function buatMailTm() {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify({ address: email, secret: secretKey }),
-    });
+    }, 1, 1000, 7000);
 
     if (acc.status === 200 || acc.status === 201) {
-      await sleep(600);
+      await sleep(400);
       const tok = await fetchWithRetry(`${MAILTM_BASE}/token`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({ address: email, secret: secretKey }),
-      });
+      }, 2, 800, 7000);
       const token = tok.data?.token;
       if (tok.status === 200 && token) {
         return { email, username, mailToken: token };
       }
     }
 
-    await sleep(statusOrDelay(acc.status, attempt));
+    await sleep(acc.status === 429 ? 2500 : 1000 * attempt);
   }
 
   throw new Error("Gagal membuat akun Mail.tm setelah beberapa percobaan");
 }
 
-async function tungguOtpMailTm(mailToken, maxWaitMs = 90000, intervalMs = 3000) {
+function ekstrakKodeOtp(text) {
+  const clean = text.replace(/<[^>]+>/g, " ");
+  const labeled = clean.match(/(?:code|otp|verification|verify|kode)[:\s#-]*(\d{4,8})\b/i);
+  if (labeled) return labeled[1];
+  const standalone = clean.match(/\b(\d{6})\b/) || clean.match(/\b(\d{4,8})\b/);
+  return standalone ? standalone[1] : null;
+}
+
+async function tungguOtpMailTm(mailToken, maxWaitMs = OTP_MAX_WAIT_MS, intervalMs = OTP_INTERVAL_MS) {
   const start = Date.now();
   while (Date.now() - start < maxWaitMs) {
     await sleep(intervalMs);
     const listRes = await fetchWithRetry(`${MAILTM_BASE}/messages`, {
       headers: { Authorization: `Bearer ${mailToken}`, Accept: "application/json" },
-    });
+    }, 1, 800, 6000);
     const msgs = Array.isArray(listRes.data) ? listRes.data : listRes.data?.["hydra:member"];
     if (listRes.status === 200 && Array.isArray(msgs) && msgs.length > 0) {
       const msgId = msgs[0].id;
       const detailRes = await fetchWithRetry(`${MAILTM_BASE}/messages/${msgId}`, {
         headers: { Authorization: `Bearer ${mailToken}`, Accept: "application/json" },
-      });
+      }, 1, 800, 6000);
       if (detailRes.status === 200 && detailRes.data) {
-        const htmlArr = Array.isArray(detailRes.data.html) ? detailRes.data.html.join(" ") : String(detailRes.data.html || "");
-        const combined = `${detailRes.data.text || ""} ${htmlArr}`;
-        const match = combined.match(/\b(\d{4,8})\b/);
-        if (match) return match[1];
+        const htmlArr = Array.isArray(detailRes.data.html)
+          ? detailRes.data.html.join(" ")
+          : String(detailRes.data.html || "");
+        const combined = `${detailRes.data.subject || ""} ${detailRes.data.text || ""} ${htmlArr}`;
+        const otp = ekstrakKodeOtp(combined);
+        if (otp) return otp;
       }
     }
   }
@@ -164,14 +175,12 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
     ...(deviceToken ? { "x-device-token": deviceToken } : {}),
   };
 
-  // 1. ListOAuthProviders
   await fetchWithRetry(`${AUTH_BASE}/ListOAuthProviders`, {
     method: "POST",
     headers,
     body: JSON.stringify({}),
-  });
+  }, 1, 800, 6000);
 
-  // 2. CaptureInvite memakai kode dari JSON ("code")
   let inviteToken = null;
   if (targetCode) {
     const refRes = await fetchWithRetry(
@@ -181,8 +190,9 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
         headers: { ...headers, "connect-timeout-ms": "2000" },
         body: JSON.stringify({ code: targetCode }),
       },
-      2,
-      2000
+      1,
+      800,
+      6000
     );
     inviteToken = findField(refRes.data, [
       "contextToken",
@@ -195,12 +205,11 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
     inviteToken = fallbackToken;
   }
 
-  // 3. StartEmailRegistration
   const startRes = await fetchWithRetry(`${AUTH_BASE}/StartEmailRegistration`, {
     method: "POST",
     headers,
     body: JSON.stringify({ email: mail.email }),
-  });
+  }, 1, 800, 7000);
 
   if (startRes.status !== 200) {
     return {
@@ -214,7 +223,6 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
     };
   }
 
-  // 4. Ambil OTP & VerifyEmailRegistration
   const code = await tungguOtpMailTm(mail.mailToken);
   if (!code) {
     return {
@@ -231,7 +239,7 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
     method: "POST",
     headers,
     body: JSON.stringify({ email: mail.email, code }),
-  });
+  }, 1, 800, 7000);
 
   const ticket = findField(verifyRes.data, [
     "registrationTicket",
@@ -252,7 +260,6 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
     };
   }
 
-  // 5. RegisterWithEmail tanpa field password
   const regPayload = {
     registrationTicket: ticket,
     displayName,
@@ -263,7 +270,7 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
     method: "POST",
     headers,
     body: JSON.stringify(regPayload),
-  });
+  }, 1, 800, 7000);
 
   return {
     index,
@@ -331,13 +338,11 @@ export default {
       : "user";
     const prefix = rawPrefix.replace(/[^a-zA-Z0-9_-]/g, "") || "user";
 
-    // Endpoint 1: /free -> dikunci mati 10 akun, kode masuk dari JSON ("code")
     if (url.pathname === "/free") {
       const summary = await jalankanBatch(FREE_LOCKED_COUNT, prefix, rawCode, "free", env);
       return jsonResponse(summary, 200);
     }
 
-    // Endpoint 2: /pro -> jumlah akun dinamis dari JSON ("count"), kode masuk dari JSON ("code")
     if (url.pathname === "/pro") {
       const parsedCount = Number(payload.count);
       const count = Number.isInteger(parsedCount) && parsedCount > 0
