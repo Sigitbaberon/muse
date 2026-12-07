@@ -1,15 +1,11 @@
 const AUTH_BASE = "https://api.hubitos.ai/hubitos.api.v1.AuthService";
 const REF_SVC_BASE = "https://api.hubitos.ai/hubitos.api.v1.ReferralService";
-
-const MAIL_PROVIDERS = [
-  "https://api.mail.gw",
-  "https://api.mail.tm",
-];
+const GM_API = "https://api.guerrillamail.com/ajax.php";
 
 const FREE_LOCKED_COUNT = 10;
 const JEDA_ANTAR_AKUN_MS = 2000;
-const OTP_MAX_WAIT_MS = 20000;
-const OTP_INTERVAL_MS = 2000;
+const OTP_MAX_WAIT_MS = 25000;
+const OTP_INTERVAL_MS = 2500;
 const FETCH_TIMEOUT_MS = 8000;
 
 const DEFAULT_DEVICE_TOKEN =
@@ -93,151 +89,75 @@ async function fetchWithRetry(url, options = {}, maxRetry = 2, baseDelayMs = 120
   }
 }
 
-async function cobaBuatInboxDiProvider(mailBase) {
-  const secretKey = `${randStr(12)}_${randStr(8)}`;
-  const domRes = await fetchWithRetry(
-    `${mailBase}/domains`,
+async function buatEmailGuerrilla() {
+  const res = await fetchWithRetry(
+    `${GM_API}?f=get_email_address&lang=en`,
     {
       headers: {
         "Accept": "application/json",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
       },
     },
-    1,
-    800,
-    6000
+    2,
+    1000,
+    7000
   );
 
-  const list = Array.isArray(domRes.data) ? domRes.data : domRes.data?.["hydra:member"];
-  if (domRes.status !== 200 || !Array.isArray(list) || list.length === 0 || !list[0]?.domain) {
-    return {
-      ok: false,
-      provider: mailBase,
-      stage: "domains",
-      status: domRes.status,
-      detail: domRes.data,
-    };
-  }
+  const email = res.data?.email_addr;
+  const sidToken = res.data?.sid_token;
 
-  const domain = list[0].domain;
-  let lastAcc = null;
-
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const username = randStr(10);
-    const email = `${username}@${domain}`;
-
-    const acc = await fetchWithRetry(
-      `${mailBase}/accounts`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ address: email, secret: secretKey }),
-      },
-      1,
-      800,
-      7000
-    );
-    lastAcc = acc;
-
-    if (acc.status === 200 || acc.status === 201) {
-      await sleep(400);
-      const tok = await fetchWithRetry(
-        `${mailBase}/token`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Accept: "application/json" },
-          body: JSON.stringify({ address: email, secret: secretKey }),
-        },
-        2,
-        800,
-        7000
-      );
-      const token = tok.data?.token;
-      if (tok.status === 200 && token) {
-        return {
-          ok: true,
-          mailBase,
-          email,
-          username,
-          mailToken: token,
-        };
-      }
-      return {
-        ok: false,
-        provider: mailBase,
-        stage: "token",
-        status: tok.status,
-        detail: tok.data,
-      };
-    }
-
-    await sleep(acc.status === 429 ? 2000 : 800 * attempt);
+  if (res.status !== 200 || !email || !sidToken) {
+    throw new Error(`Gagal membuat email Guerrilla Mail (${JSON.stringify(res)})`);
   }
 
   return {
-    ok: false,
-    provider: mailBase,
-    stage: "accounts",
-    status: lastAcc?.status ?? 0,
-    detail: lastAcc?.data ?? null,
+    email,
+    sidToken,
   };
 }
 
-async function buatInboxSementara(env) {
-  const providers = env.MAIL_API_BASE
-    ? [env.MAIL_API_BASE.replace(/\/+$/, ""), ...MAIL_PROVIDERS]
-    : MAIL_PROVIDERS;
-
-  const uniqueProviders = [...new Set(providers)];
-  const logs = [];
-
-  for (const base of uniqueProviders) {
-    const res = await cobaBuatInboxDiProvider(base);
-    if (res.ok) return res;
-    logs.push(res);
-  }
-
-  throw new Error(`Gagal membuat inbox sementara: ${JSON.stringify(logs)}`);
-}
-
 function ekstrakKodeOtp(text) {
-  const clean = text.replace(/<[^>]+>/g, " ");
+  const clean = String(text || "").replace(/<[^>]+>/g, " ");
   const labeled = clean.match(/(?:code|otp|verification|verify|kode)[:\s#-]*(\d{4,8})\b/i);
   if (labeled) return labeled[1];
   const standalone = clean.match(/\b(\d{6})\b/) || clean.match(/\b(\d{4,8})\b/);
   return standalone ? standalone[1] : null;
 }
 
-async function tungguOtpInbox(mailBase, mailToken, maxWaitMs = OTP_MAX_WAIT_MS, intervalMs = OTP_INTERVAL_MS) {
+async function tungguOtpGuerrilla(sidToken, maxWaitMs = OTP_MAX_WAIT_MS, intervalMs = OTP_INTERVAL_MS) {
   const start = Date.now();
   while (Date.now() - start < maxWaitMs) {
     await sleep(intervalMs);
     const listRes = await fetchWithRetry(
-      `${mailBase}/messages`,
+      `${GM_API}?f=get_email_list&offset=0&sid_token=${encodeURIComponent(sidToken)}`,
       {
-        headers: { Authorization: `Bearer ${mailToken}`, Accept: "application/json" },
+        headers: {
+          "Accept": "application/json",
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        },
       },
       1,
       800,
       6000
     );
-    const msgs = Array.isArray(listRes.data) ? listRes.data : listRes.data?.["hydra:member"];
-    if (listRes.status === 200 && Array.isArray(msgs) && msgs.length > 0) {
-      const msgId = msgs[0].id;
+
+    const list = Array.isArray(listRes.data?.list) ? listRes.data.list : [];
+    const validMsg = list.find((m) => m && m.mail_id && String(m.mail_id) !== "1");
+    if (listRes.status === 200 && validMsg) {
       const detailRes = await fetchWithRetry(
-        `${mailBase}/messages/${msgId}`,
+        `${GM_API}?f=fetch_email&email_id=${encodeURIComponent(validMsg.mail_id)}&sid_token=${encodeURIComponent(sidToken)}`,
         {
-          headers: { Authorization: `Bearer ${mailToken}`, Accept: "application/json" },
+          headers: {
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          },
         },
         1,
         800,
         6000
       );
       if (detailRes.status === 200 && detailRes.data) {
-        const htmlArr = Array.isArray(detailRes.data.html)
-          ? detailRes.data.html.join(" ")
-          : String(detailRes.data.html || "");
-        const combined = `${detailRes.data.subject || ""} ${detailRes.data.text || ""} ${htmlArr}`;
+        const combined = `${detailRes.data.mail_subject || ""} ${detailRes.data.mail_body || ""}`;
         const otp = ekstrakKodeOtp(combined);
         if (otp) return otp;
       }
@@ -251,7 +171,7 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
   const deviceToken = env.HUBITOS_DEVICE_TOKEN || DEFAULT_DEVICE_TOKEN;
   const fallbackToken = env.HUBITOS_FALLBACK_TOKEN || DEFAULT_FALLBACK_TOKEN;
 
-  const mail = await buatInboxSementara(env);
+  const mail = await buatEmailGuerrilla();
 
   const headers = {
     ...BASE_HEADERS,
@@ -322,7 +242,7 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
   }
 
   // 4. Tunggu OTP & VerifyEmailRegistration
-  const code = await tungguOtpInbox(mail.mailBase, mail.mailToken);
+  const code = await tungguOtpGuerrilla(mail.sidToken);
   if (!code) {
     return {
       index,
