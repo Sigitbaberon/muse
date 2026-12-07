@@ -85,48 +85,70 @@ async function fetchWithRetry(url, options = {}, maxRetry = 2, baseDelayMs = 120
 
 async function buatMailTm() {
   const secretKey = `${randStr(12)}_${randStr(8)}`;
-  let domain = null;
+  let lastInfo = null;
 
   for (let i = 1; i <= 3; i++) {
-    const { status, data } = await fetchWithRetry(`${MAILTM_BASE}/domains`, {
-      headers: { Accept: "application/json" },
-    }, 1, 1000, 6000);
-    const list = Array.isArray(data) ? data : data?.["hydra:member"];
-    if (status === 200 && Array.isArray(list) && list.length > 0) {
-      domain = list[0].domain;
-      break;
+    const res = await fetchWithRetry(
+      `${MAILTM_BASE}/domains`,
+      {
+        headers: {
+          "Accept": "application/json",
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        },
+      },
+      1,
+      1000,
+      6000
+    );
+    lastInfo = res;
+    const list = Array.isArray(res.data) ? res.data : res.data?.["hydra:member"];
+    if (res.status === 200 && Array.isArray(list) && list.length > 0) {
+      const domain = list[0].domain;
+      if (domain) {
+        for (let attempt = 1; attempt <= 4; attempt++) {
+          const username = randStr(10);
+          const email = `${username}@${domain}`;
+
+          const acc = await fetchWithRetry(
+            `${MAILTM_BASE}/accounts`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Accept: "application/json" },
+              body: JSON.stringify({ address: email, secret: secretKey }),
+            },
+            1,
+            1000,
+            7000
+          );
+
+          if (acc.status === 200 || acc.status === 201) {
+            await sleep(400);
+            const tok = await fetchWithRetry(
+              `${MAILTM_BASE}/token`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Accept: "application/json" },
+                body: JSON.stringify({ address: email, secret: secretKey }),
+              },
+              2,
+              800,
+              7000
+            );
+            const token = tok.data?.token;
+            if (tok.status === 200 && token) {
+              return { email, username, mailToken: token };
+            }
+          }
+
+          await sleep(acc.status === 429 ? 2500 : 1000 * attempt);
+        }
+        throw new Error("Gagal membuat akun Mail.tm setelah beberapa percobaan");
+      }
     }
     await sleep(1000 * i);
   }
-  if (!domain) throw new Error("Gagal mengambil domain Mail.tm");
 
-  for (let attempt = 1; attempt <= 4; attempt++) {
-    const username = randStr(10);
-    const email = `${username}@${domain}`;
-
-    const acc = await fetchWithRetry(`${MAILTM_BASE}/accounts`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ address: email, secret: secretKey }),
-    }, 1, 1000, 7000);
-
-    if (acc.status === 200 || acc.status === 201) {
-      await sleep(400);
-      const tok = await fetchWithRetry(`${MAILTM_BASE}/token`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ address: email, secret: secretKey }),
-      }, 2, 800, 7000);
-      const token = tok.data?.token;
-      if (tok.status === 200 && token) {
-        return { email, username, mailToken: token };
-      }
-    }
-
-    await sleep(acc.status === 429 ? 2500 : 1000 * attempt);
-  }
-
-  throw new Error("Gagal membuat akun Mail.tm setelah beberapa percobaan");
+  throw new Error(`Gagal mengambil domain Mail.tm (${JSON.stringify(lastInfo)})`);
 }
 
 function ekstrakKodeOtp(text) {
