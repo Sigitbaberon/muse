@@ -3,16 +3,11 @@ const REF_SVC_BASE = "https://api.hubitos.ai/hubitos.api.v1.ReferralService";
 const GM_API = "https://api.guerrillamail.com/ajax.php";
 
 const FREE_LOCKED_COUNT = 10;
-const JEDA_ANTAR_AKUN_MS = 2000;
-const OTP_MAX_WAIT_MS = 25000;
+const BONUS_PER_SUCCESS = 100;
+const JEDA_ANTAR_AKUN_MS = 2500;
+const OTP_MAX_WAIT_MS = 35000;
 const OTP_INTERVAL_MS = 2500;
 const FETCH_TIMEOUT_MS = 8000;
-
-const DEFAULT_DEVICE_TOKEN =
-  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodWJpdG9zIiwic3ViIjoiMjEyOTYwOTQ2NDYwNzY3ODQ2NCIsImF1ZCI6WyJodWJpdG9zLWRldmljZSJdLCJleHAiOjE4MjgxMDk0MzcsIm5iZiI6MTc5NjU3MzQzNywiaWF0IjoxNzk2NTczNDM3fQ._fRuNgpLV2GpfXrkLLdC9kqxKgVFJCPYIHAh_RMi1Mc";
-
-const DEFAULT_FALLBACK_TOKEN =
-  "DSlRSb7CqIb3SlHD8nJVq9jQ6lFpN1QbHkEXvmuPAIM";
 
 const BASE_HEADERS = {
   "User-Agent": "Mozilla/5.0 (Android 15; Mobile; rv:160.0) Gecko/160.0 Firefox/160.0",
@@ -115,13 +110,10 @@ async function buatEmailGuerrilla() {
   const sidToken = res.data?.sid_token;
 
   if (res.status !== 200 || !email || !sidToken) {
-    throw new Error(`Gagal membuat email Guerrilla Mail (${JSON.stringify(res)})`);
+    throw new Error(`Inbox gagal dibuat (${JSON.stringify(res)})`);
   }
 
-  return {
-    email,
-    sidToken,
-  };
+  return { email, sidToken };
 }
 
 function ekstrakKodeOtp(text) {
@@ -174,25 +166,17 @@ async function tungguOtpGuerrilla(sidToken, maxWaitMs = OTP_MAX_WAIT_MS, interva
   return null;
 }
 
-async function daftarSatuAkun(index, prefix, targetCode, env) {
+async function daftarSatuAkun(index, prefix, targetCode) {
   const displayName = `${prefix}-${randStr(6)}`;
   const generatedPassword = buatPasswordInternal();
-  const deviceToken = env.HUBITOS_DEVICE_TOKEN || DEFAULT_DEVICE_TOKEN;
-  const fallbackToken = env.HUBITOS_FALLBACK_TOKEN || DEFAULT_FALLBACK_TOKEN;
 
   const mail = await buatEmailGuerrilla();
 
-  const headers = {
-    ...BASE_HEADERS,
-    ...(deviceToken ? { "x-device-token": deviceToken } : {}),
-  };
-
-  // 1. ListOAuthProviders
   await fetchWithRetry(
     `${AUTH_BASE}/ListOAuthProviders`,
     {
       method: "POST",
-      headers,
+      headers: BASE_HEADERS,
       body: JSON.stringify({}),
     },
     1,
@@ -200,14 +184,13 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
     6000
   );
 
-  // 2. CaptureReferral menggunakan kode dari JSON ("code")
   let inviteToken = null;
   if (targetCode) {
     const refRes = await fetchWithRetry(
       `${REF_SVC_BASE}/CaptureReferral`,
       {
         method: "POST",
-        headers: { ...headers, "connect-timeout-ms": "2000" },
+        headers: { ...BASE_HEADERS, "connect-timeout-ms": "2000" },
         body: JSON.stringify({ code: targetCode }),
       },
       1,
@@ -221,16 +204,12 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
       "token",
     ]);
   }
-  if (!inviteToken && fallbackToken) {
-    inviteToken = fallbackToken;
-  }
 
-  // 3. StartEmailRegistration
   const startRes = await fetchWithRetry(
     `${AUTH_BASE}/StartEmailRegistration`,
     {
       method: "POST",
-      headers,
+      headers: BASE_HEADERS,
       body: JSON.stringify({ email: mail.email }),
     },
     1,
@@ -243,23 +222,22 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
       index,
       email: mail.email,
       displayName,
-      ok: false,
+      success: false,
       step: "StartEmailRegistration",
       status: startRes.status,
       error: startRes.data,
     };
   }
 
-  // 4. Tunggu OTP & VerifyEmailRegistration
   const code = await tungguOtpGuerrilla(mail.sidToken);
   if (!code) {
     return {
       index,
       email: mail.email,
       displayName,
-      ok: false,
+      success: false,
       step: "OTP",
-      error: "OTP tidak ditemukan dalam batas waktu",
+      error: "Kode belum masuk dalam batas waktu",
     };
   }
 
@@ -267,7 +245,7 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
     `${AUTH_BASE}/VerifyEmailRegistration`,
     {
       method: "POST",
-      headers,
+      headers: BASE_HEADERS,
       body: JSON.stringify({ email: mail.email, code }),
     },
     1,
@@ -287,14 +265,13 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
       index,
       email: mail.email,
       displayName,
-      ok: false,
+      success: false,
       step: "VerifyEmailRegistration",
       status: verifyRes.status,
       error: verifyRes.data,
     };
   }
 
-  // 5. RegisterWithEmail (password dikirim ke Hubitos agar lolos min_length 8)
   const regPayload = {
     registrationTicket: ticket,
     password: generatedPassword,
@@ -306,7 +283,7 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
     `${AUTH_BASE}/RegisterWithEmail`,
     {
       method: "POST",
-      headers,
+      headers: BASE_HEADERS,
       body: JSON.stringify(regPayload),
     },
     1,
@@ -314,38 +291,60 @@ async function daftarSatuAkun(index, prefix, targetCode, env) {
     7000
   );
 
+  const ok = regRes.status === 200;
   return {
     index,
     email: mail.email,
     displayName,
-    ok: regRes.status === 200,
+    success: ok,
+    step: "RegisterWithEmail",
     status: regRes.status,
-    response: regRes.data,
+    userId: ok ? (regRes.data?.user?.id || null) : null,
+    error: ok ? null : regRes.data,
   };
 }
 
-async function jalankanBatch(targetCount, prefix, targetCode, mode, env) {
-  const results = [];
+async function jalankanBatch(targetCount, prefix, targetCode, mode) {
+  const startedAt = new Date().toISOString();
+  const accounts = [];
+
   for (let i = 1; i <= targetCount; i++) {
     try {
-      const item = await daftarSatuAkun(i, prefix, targetCode, env);
-      results.push(item);
+      const item = await daftarSatuAkun(i, prefix, targetCode);
+      accounts.push(item);
     } catch (err) {
-      results.push({ index: i, ok: false, error: String(err) });
+      accounts.push({
+        index: i,
+        email: null,
+        displayName: `${prefix}-${randStr(6)}`,
+        success: false,
+        step: "Init",
+        status: 0,
+        userId: null,
+        error: String(err),
+      });
     }
     if (i < targetCount) {
       await sleep(JEDA_ANTAR_AKUN_MS);
     }
   }
 
-  const successCount = results.filter((r) => r.ok).length;
+  const successCount = accounts.filter((a) => a.success).length;
+  const failedCount = targetCount - successCount;
+  const addedBalance = successCount * BONUS_PER_SUCCESS;
+
   return {
+    ok: successCount > 0,
     mode,
-    requestedOrLockedCount: targetCount,
-    successCount,
-    failedCount: targetCount - successCount,
-    estimatedBonusCredits: successCount * 100,
-    results,
+    code: targetCode,
+    timestamp: startedAt,
+    summary: {
+      requestedCount: targetCount,
+      successCount,
+      failedCount,
+      addedBalance,
+    },
+    accounts,
   };
 }
 
@@ -357,7 +356,7 @@ function jsonResponse(body, status = 200) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request) {
     const url = new URL(request.url);
 
     if (request.method !== "POST") {
@@ -381,8 +380,8 @@ export default {
     const prefix = rawPrefix.replace(/[^a-zA-Z0-9_-]/g, "") || "user";
 
     if (url.pathname === "/free") {
-      const summary = await jalankanBatch(FREE_LOCKED_COUNT, prefix, rawCode, "free", env);
-      return jsonResponse(summary, 200);
+      const result = await jalankanBatch(FREE_LOCKED_COUNT, prefix, rawCode, "free");
+      return jsonResponse(result, 200);
     }
 
     if (url.pathname === "/pro") {
@@ -390,8 +389,8 @@ export default {
       const count = Number.isInteger(parsedCount) && parsedCount > 0
         ? Math.min(parsedCount, 100)
         : 10;
-      const summary = await jalankanBatch(count, prefix, rawCode, "pro", env);
-      return jsonResponse(summary, 200);
+      const result = await jalankanBatch(count, prefix, rawCode, "pro");
+      return jsonResponse(result, 200);
     }
 
     return jsonResponse({ error: "Endpoint tidak ditemukan" }, 404);
