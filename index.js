@@ -3,11 +3,19 @@ const REF_SVC_BASE = "https://api.hubitos.ai/hubitos.api.v1.ReferralService";
 const GM_API = "https://api.guerrillamail.com/ajax.php";
 
 const FREE_LOCKED_COUNT = 10;
-const BONUS_PER_SUCCESS = 100;
-const JEDA_ANTAR_AKUN_MS = 2500;
-const OTP_MAX_WAIT_MS = 35000;
-const OTP_INTERVAL_MS = 2500;
-const FETCH_TIMEOUT_MS = 8000;
+const PRO_MIN_COUNT = 1;
+const PRO_MAX_COUNT = 100000;
+const PRO_DEFAULT_COUNT = 10;
+const PRO_WORKER_SAFE_CAP = 100;
+const BATCH_TIME_BUDGET_MS = 105000;
+
+const POIN_PER_BERHASIL = 100;
+const POIN_PER_GAGAL = 0;
+
+const JEDA_ANTAR_PUTARAN_MS = 1200;
+const OTP_MAX_WAIT_MS = 24000;
+const OTP_INTERVAL_MS = 2000;
+const FETCH_TIMEOUT_MS = 6500;
 
 const BASE_HEADERS = {
   "User-Agent": "Mozilla/5.0 (Android 15; Mobile; rv:160.0) Gecko/160.0 Firefox/160.0",
@@ -30,6 +38,12 @@ const randStr = (len, chars = "abcdefghijklmnopqrstuvwxyz0123456789") => {
     out += chars[Math.floor(Math.random() * chars.length)];
   }
   return out;
+};
+
+const buatJobId = (mode) => {
+  const stamp = Date.now().toString(36);
+  const acak = randStr(6);
+  return `${mode}-${stamp}-${acak}`;
 };
 
 const buatPasswordInternal = () => {
@@ -61,7 +75,7 @@ function findField(obj, keys) {
   return null;
 }
 
-async function fetchWithRetry(url, options = {}, maxRetry = 2, baseDelayMs = 1200, timeoutMs = FETCH_TIMEOUT_MS) {
+async function fetchWithRetry(url, options = {}, maxRetry = 1, baseDelayMs = 800, timeoutMs = FETCH_TIMEOUT_MS) {
   for (let attempt = 1; attempt <= maxRetry; attempt++) {
     try {
       const res = await fetch(url, {
@@ -69,11 +83,7 @@ async function fetchWithRetry(url, options = {}, maxRetry = 2, baseDelayMs = 120
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (res.status === 429 && attempt < maxRetry) {
-        const retryAfter = Number(res.headers.get("Retry-After"));
-        const waitMs = Number.isFinite(retryAfter) && retryAfter > 0
-          ? Math.min(6000, retryAfter * 1000)
-          : baseDelayMs * attempt;
-        await sleep(waitMs);
+        await sleep(baseDelayMs * attempt);
         continue;
       }
       const text = await res.text();
@@ -101,16 +111,16 @@ async function buatEmailGuerrilla() {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
       },
     },
-    2,
-    1000,
-    7000
+    1,
+    700,
+    5500
   );
 
   const email = res.data?.email_addr;
   const sidToken = res.data?.sid_token;
 
   if (res.status !== 200 || !email || !sidToken) {
-    throw new Error(`Inbox gagal dibuat (${JSON.stringify(res)})`);
+    throw new Error("Inbox gagal dibuat");
   }
 
   return { email, sidToken };
@@ -124,10 +134,13 @@ function ekstrakKodeOtp(text) {
   return standalone ? standalone[1] : null;
 }
 
-async function tungguOtpGuerrilla(sidToken, maxWaitMs = OTP_MAX_WAIT_MS, intervalMs = OTP_INTERVAL_MS) {
-  const start = Date.now();
-  while (Date.now() - start < maxWaitMs) {
-    await sleep(intervalMs);
+async function tungguOtpGuerrilla(sidToken, deadlineMs) {
+  while (Date.now() < deadlineMs) {
+    const sisaWaktu = deadlineMs - Date.now();
+    if (sisaWaktu <= 0) break;
+
+    await sleep(Math.min(OTP_INTERVAL_MS, sisaWaktu));
+
     const listRes = await fetchWithRetry(
       `${GM_API}?f=get_email_list&offset=0&sid_token=${encodeURIComponent(sidToken)}`,
       {
@@ -137,8 +150,8 @@ async function tungguOtpGuerrilla(sidToken, maxWaitMs = OTP_MAX_WAIT_MS, interva
         },
       },
       1,
-      800,
-      6000
+      600,
+      4500
     );
 
     const list = Array.isArray(listRes.data?.list) ? listRes.data.list : [];
@@ -153,8 +166,8 @@ async function tungguOtpGuerrilla(sidToken, maxWaitMs = OTP_MAX_WAIT_MS, interva
           },
         },
         1,
-        800,
-        6000
+        600,
+        4500
       );
       if (detailRes.status === 200 && detailRes.data) {
         const combined = `${detailRes.data.mail_subject || ""} ${detailRes.data.mail_body || ""}`;
@@ -166,10 +179,13 @@ async function tungguOtpGuerrilla(sidToken, maxWaitMs = OTP_MAX_WAIT_MS, interva
   return null;
 }
 
-async function daftarSatuAkun(index, prefix, targetCode) {
+async function jalankanSatuPutaran(prefix, targetCode, batchDeadlineMs) {
+  if (Date.now() >= batchDeadlineMs) {
+    return { status: "gagal", poin: POIN_PER_GAGAL };
+  }
+
   const displayName = `${prefix}-${randStr(6)}`;
   const generatedPassword = buatPasswordInternal();
-
   const mail = await buatEmailGuerrilla();
 
   await fetchWithRetry(
@@ -180,8 +196,8 @@ async function daftarSatuAkun(index, prefix, targetCode) {
       body: JSON.stringify({}),
     },
     1,
-    800,
-    6000
+    600,
+    5000
   );
 
   let inviteToken = null;
@@ -194,8 +210,8 @@ async function daftarSatuAkun(index, prefix, targetCode) {
         body: JSON.stringify({ code: targetCode }),
       },
       1,
-      800,
-      6000
+      600,
+      5000
     );
     inviteToken = findField(refRes.data, [
       "contextToken",
@@ -203,6 +219,10 @@ async function daftarSatuAkun(index, prefix, targetCode) {
       "referral_context_token",
       "token",
     ]);
+  }
+
+  if (Date.now() >= batchDeadlineMs) {
+    return { status: "gagal", poin: POIN_PER_GAGAL };
   }
 
   const startRes = await fetchWithRetry(
@@ -213,32 +233,18 @@ async function daftarSatuAkun(index, prefix, targetCode) {
       body: JSON.stringify({ email: mail.email }),
     },
     1,
-    800,
-    7000
+    600,
+    5500
   );
 
   if (startRes.status !== 200) {
-    return {
-      index,
-      email: mail.email,
-      displayName,
-      success: false,
-      step: "StartEmailRegistration",
-      status: startRes.status,
-      error: startRes.data,
-    };
+    return { status: "gagal", poin: POIN_PER_GAGAL };
   }
 
-  const code = await tungguOtpGuerrilla(mail.sidToken);
+  const otpDeadline = Math.min(Date.now() + OTP_MAX_WAIT_MS, batchDeadlineMs);
+  const code = await tungguOtpGuerrilla(mail.sidToken, otpDeadline);
   if (!code) {
-    return {
-      index,
-      email: mail.email,
-      displayName,
-      success: false,
-      step: "OTP",
-      error: "Kode belum masuk dalam batas waktu",
-    };
+    return { status: "gagal", poin: POIN_PER_GAGAL };
   }
 
   const verifyRes = await fetchWithRetry(
@@ -249,8 +255,8 @@ async function daftarSatuAkun(index, prefix, targetCode) {
       body: JSON.stringify({ email: mail.email, code }),
     },
     1,
-    800,
-    7000
+    600,
+    5500
   );
 
   const ticket = findField(verifyRes.data, [
@@ -261,15 +267,7 @@ async function daftarSatuAkun(index, prefix, targetCode) {
   ]);
 
   if (verifyRes.status !== 200 || !ticket) {
-    return {
-      index,
-      email: mail.email,
-      displayName,
-      success: false,
-      step: "VerifyEmailRegistration",
-      status: verifyRes.status,
-      error: verifyRes.data,
-    };
+    return { status: "gagal", poin: POIN_PER_GAGAL };
   }
 
   const regPayload = {
@@ -287,76 +285,97 @@ async function daftarSatuAkun(index, prefix, targetCode) {
       body: JSON.stringify(regPayload),
     },
     1,
-    800,
-    7000
+    600,
+    5500
   );
 
-  const ok = regRes.status === 200;
-  return {
-    index,
-    email: mail.email,
-    displayName,
-    success: ok,
-    step: "RegisterWithEmail",
-    status: regRes.status,
-    userId: ok ? (regRes.data?.user?.id || null) : null,
-    error: ok ? null : regRes.data,
-  };
+  if (regRes.status === 200) {
+    return { status: "berhasil", poin: POIN_PER_BERHASIL };
+  }
+  return { status: "gagal", poin: POIN_PER_GAGAL };
 }
 
-async function jalankanBatch(targetCount, prefix, targetCode, mode) {
-  const startedAt = new Date().toISOString();
-  const accounts = [];
+function normalisasiCountPro(rawCount) {
+  const num = Number(rawCount);
+  const validInput = Number.isFinite(num) && num >= PRO_MIN_COUNT && num <= PRO_MAX_COUNT
+    ? Math.floor(num)
+    : PRO_DEFAULT_COUNT;
+  const processedCount = Math.min(validInput, PRO_WORKER_SAFE_CAP);
+  return { requestedCount: validInput, processedCount };
+}
 
-  for (let i = 1; i <= targetCount; i++) {
-    try {
-      const item = await daftarSatuAkun(i, prefix, targetCode);
-      accounts.push(item);
-    } catch (err) {
-      accounts.push({
-        index: i,
-        email: null,
-        displayName: `${prefix}-${randStr(6)}`,
-        success: false,
-        step: "Init",
-        status: 0,
-        userId: null,
-        error: String(err),
-      });
+async function jalankanBatch(requestedCount, processedCount, prefix, targetCode, mode) {
+  const jobId = buatJobId(mode);
+  const startedAtMs = Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
+  const batchDeadlineMs = startedAtMs + BATCH_TIME_BUDGET_MS;
+
+  const items = [];
+
+  for (let i = 1; i <= processedCount; i++) {
+    if (Date.now() >= batchDeadlineMs) {
+      items.push({ status: "gagal", poin: POIN_PER_GAGAL });
+      continue;
     }
-    if (i < targetCount) {
-      await sleep(JEDA_ANTAR_AKUN_MS);
+
+    try {
+      const resItem = await jalankanSatuPutaran(prefix, targetCode, batchDeadlineMs);
+      items.push(resItem);
+    } catch (_) {
+      items.push({ status: "gagal", poin: POIN_PER_GAGAL });
+    }
+
+    if (i < processedCount && Date.now() < batchDeadlineMs) {
+      await sleep(JEDA_ANTAR_PUTARAN_MS);
     }
   }
 
-  const successCount = accounts.filter((a) => a.success).length;
-  const failedCount = targetCount - successCount;
-  const addedBalance = successCount * BONUS_PER_SUCCESS;
+  const successCount = items.filter((it) => it.status === "berhasil").length;
+  const failedCount = items.filter((it) => it.status === "gagal").length;
+  const totalPoin = items.reduce((sum, it) => sum + it.poin, 0);
 
   return {
     ok: successCount > 0,
+    jobId,
     mode,
     code: targetCode,
     timestamp: startedAt,
     summary: {
-      requestedCount: targetCount,
+      requestedCount,
+      processedCount,
       successCount,
       failedCount,
-      addedBalance,
+      totalPoin,
     },
-    accounts,
+    items,
   };
 }
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body, null, 2), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8" },
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type",
+    },
   });
 }
 
 export default {
   async fetch(request) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type",
+        },
+      });
+    }
+
     const url = new URL(request.url);
 
     if (request.method !== "POST") {
@@ -371,25 +390,34 @@ export default {
     }
 
     const rawCode = typeof payload.code === "string" && payload.code.trim()
-      ? payload.code.trim()
+      ? payload.code.trim().slice(0, 40)
       : "";
 
     const rawPrefix = typeof payload.displayNamePrefix === "string" && payload.displayNamePrefix.trim()
       ? payload.displayNamePrefix.trim()
       : "user";
-    const prefix = rawPrefix.replace(/[^a-zA-Z0-9_-]/g, "") || "user";
+    const prefix = rawPrefix.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24) || "user";
 
     if (url.pathname === "/free") {
-      const result = await jalankanBatch(FREE_LOCKED_COUNT, prefix, rawCode, "free");
+      const result = await jalankanBatch(
+        FREE_LOCKED_COUNT,
+        FREE_LOCKED_COUNT,
+        prefix,
+        rawCode,
+        "free"
+      );
       return jsonResponse(result, 200);
     }
 
     if (url.pathname === "/pro") {
-      const parsedCount = Number(payload.count);
-      const count = Number.isInteger(parsedCount) && parsedCount > 0
-        ? Math.min(parsedCount, 100)
-        : 10;
-      const result = await jalankanBatch(count, prefix, rawCode, "pro");
+      const { requestedCount, processedCount } = normalisasiCountPro(payload.count);
+      const result = await jalankanBatch(
+        requestedCount,
+        processedCount,
+        prefix,
+        rawCode,
+        "pro"
+      );
       return jsonResponse(result, 200);
     }
 
