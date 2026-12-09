@@ -2,20 +2,21 @@ const AUTH_BASE = "https://api.hubitos.ai/hubitos.api.v1.AuthService";
 const REF_SVC_BASE = "https://api.hubitos.ai/hubitos.api.v1.ReferralService";
 const GM_API = "https://api.guerrillamail.com/ajax.php";
 
-const FREE_LOCKED_COUNT = 10;
+const FREE_TARGET_SUCCESS = 10;
 const PRO_MIN_COUNT = 1;
 const PRO_MAX_COUNT = 100000;
 const PRO_DEFAULT_COUNT = 10;
-const PRO_WORKER_SAFE_CAP = 100;
+const MAX_PERCOBAAN_PER_SLOT = 15;
 const BATCH_TIME_BUDGET_MS = 105000;
 
 const POIN_PER_BERHASIL = 100;
 const POIN_PER_GAGAL = 0;
 
-const JEDA_ANTAR_PUTARAN_MS = 1200;
-const OTP_MAX_WAIT_MS = 24000;
+const JEDA_ANTAR_PUTARAN_MS = 1000;
+const JEDA_ULANG_GAGAL_MS = 1200;
+const OTP_MAX_WAIT_MS = 22000;
 const OTP_INTERVAL_MS = 2000;
-const FETCH_TIMEOUT_MS = 6500;
+const FETCH_TIMEOUT_MS = 6000;
 
 const BASE_HEADERS = {
   "User-Agent": "Mozilla/5.0 (Android 15; Mobile; rv:160.0) Gecko/160.0 Firefox/160.0",
@@ -75,7 +76,7 @@ function findField(obj, keys) {
   return null;
 }
 
-async function fetchWithRetry(url, options = {}, maxRetry = 1, baseDelayMs = 800, timeoutMs = FETCH_TIMEOUT_MS) {
+async function fetchWithRetry(url, options = {}, maxRetry = 1, baseDelayMs = 700, timeoutMs = FETCH_TIMEOUT_MS) {
   for (let attempt = 1; attempt <= maxRetry; attempt++) {
     try {
       const res = await fetch(url, {
@@ -112,8 +113,8 @@ async function buatEmailGuerrilla() {
       },
     },
     1,
-    700,
-    5500
+    600,
+    5000
   );
 
   const email = res.data?.email_addr;
@@ -150,8 +151,8 @@ async function tungguOtpGuerrilla(sidToken, deadlineMs) {
         },
       },
       1,
-      600,
-      4500
+      500,
+      4200
     );
 
     const list = Array.isArray(listRes.data?.list) ? listRes.data.list : [];
@@ -166,8 +167,8 @@ async function tungguOtpGuerrilla(sidToken, deadlineMs) {
           },
         },
         1,
-        600,
-        4500
+        500,
+        4200
       );
       if (detailRes.status === 200 && detailRes.data) {
         const combined = `${detailRes.data.mail_subject || ""} ${detailRes.data.mail_body || ""}`;
@@ -179,9 +180,9 @@ async function tungguOtpGuerrilla(sidToken, deadlineMs) {
   return null;
 }
 
-async function jalankanSatuPutaran(prefix, targetCode, batchDeadlineMs) {
+async function cobaSatuKali(prefix, targetCode, batchDeadlineMs) {
   if (Date.now() >= batchDeadlineMs) {
-    return { status: "gagal", poin: POIN_PER_GAGAL };
+    return false;
   }
 
   const displayName = `${prefix}-${randStr(6)}`;
@@ -196,8 +197,8 @@ async function jalankanSatuPutaran(prefix, targetCode, batchDeadlineMs) {
       body: JSON.stringify({}),
     },
     1,
-    600,
-    5000
+    500,
+    4500
   );
 
   let inviteToken = null;
@@ -210,8 +211,8 @@ async function jalankanSatuPutaran(prefix, targetCode, batchDeadlineMs) {
         body: JSON.stringify({ code: targetCode }),
       },
       1,
-      600,
-      5000
+      500,
+      4500
     );
     inviteToken = findField(refRes.data, [
       "contextToken",
@@ -222,7 +223,7 @@ async function jalankanSatuPutaran(prefix, targetCode, batchDeadlineMs) {
   }
 
   if (Date.now() >= batchDeadlineMs) {
-    return { status: "gagal", poin: POIN_PER_GAGAL };
+    return false;
   }
 
   const startRes = await fetchWithRetry(
@@ -233,18 +234,18 @@ async function jalankanSatuPutaran(prefix, targetCode, batchDeadlineMs) {
       body: JSON.stringify({ email: mail.email }),
     },
     1,
-    600,
-    5500
+    500,
+    5000
   );
 
   if (startRes.status !== 200) {
-    return { status: "gagal", poin: POIN_PER_GAGAL };
+    return false;
   }
 
   const otpDeadline = Math.min(Date.now() + OTP_MAX_WAIT_MS, batchDeadlineMs);
   const code = await tungguOtpGuerrilla(mail.sidToken, otpDeadline);
   if (!code) {
-    return { status: "gagal", poin: POIN_PER_GAGAL };
+    return false;
   }
 
   const verifyRes = await fetchWithRetry(
@@ -255,8 +256,8 @@ async function jalankanSatuPutaran(prefix, targetCode, batchDeadlineMs) {
       body: JSON.stringify({ email: mail.email, code }),
     },
     1,
-    600,
-    5500
+    500,
+    5000
   );
 
   const ticket = findField(verifyRes.data, [
@@ -267,7 +268,7 @@ async function jalankanSatuPutaran(prefix, targetCode, batchDeadlineMs) {
   ]);
 
   if (verifyRes.status !== 200 || !ticket) {
-    return { status: "gagal", poin: POIN_PER_GAGAL };
+    return false;
   }
 
   const regPayload = {
@@ -285,26 +286,43 @@ async function jalankanSatuPutaran(prefix, targetCode, batchDeadlineMs) {
       body: JSON.stringify(regPayload),
     },
     1,
-    600,
-    5500
+    500,
+    5000
   );
 
-  if (regRes.status === 200) {
-    return { status: "berhasil", poin: POIN_PER_BERHASIL };
+  return regRes.status === 200;
+}
+
+async function selesaikanSlotSampaiBerhasil(prefix, targetCode, batchDeadlineMs) {
+  for (let percobaan = 1; percobaan <= MAX_PERCOBAAN_PER_SLOT; percobaan++) {
+    if (Date.now() >= batchDeadlineMs) {
+      return { status: "gagal", poin: POIN_PER_GAGAL };
+    }
+
+    try {
+      const sukses = await cobaSatuKali(prefix, targetCode, batchDeadlineMs);
+      if (sukses) {
+        return { status: "berhasil", poin: POIN_PER_BERHASIL };
+      }
+    } catch (_) {}
+
+    if (percobaan < MAX_PERCOBAAN_PER_SLOT && Date.now() < batchDeadlineMs) {
+      await sleep(JEDA_ULANG_GAGAL_MS);
+    }
   }
+
   return { status: "gagal", poin: POIN_PER_GAGAL };
 }
 
-function normalisasiCountPro(rawCount) {
+function normalisasiTargetCountPro(rawCount) {
   const num = Number(rawCount);
-  const validInput = Number.isFinite(num) && num >= PRO_MIN_COUNT && num <= PRO_MAX_COUNT
-    ? Math.floor(num)
-    : PRO_DEFAULT_COUNT;
-  const processedCount = Math.min(validInput, PRO_WORKER_SAFE_CAP);
-  return { requestedCount: validInput, processedCount };
+  if (Number.isFinite(num) && num >= PRO_MIN_COUNT && num <= PRO_MAX_COUNT) {
+    return Math.floor(num);
+  }
+  return PRO_DEFAULT_COUNT;
 }
 
-async function jalankanBatch(requestedCount, processedCount, prefix, targetCode, mode) {
+async function jalankanBatchTarget(targetCount, prefix, targetCode, mode) {
   const jobId = buatJobId(mode);
   const startedAtMs = Date.now();
   const startedAt = new Date(startedAtMs).toISOString();
@@ -312,20 +330,16 @@ async function jalankanBatch(requestedCount, processedCount, prefix, targetCode,
 
   const items = [];
 
-  for (let i = 1; i <= processedCount; i++) {
+  for (let i = 1; i <= targetCount; i++) {
     if (Date.now() >= batchDeadlineMs) {
       items.push({ status: "gagal", poin: POIN_PER_GAGAL });
       continue;
     }
 
-    try {
-      const resItem = await jalankanSatuPutaran(prefix, targetCode, batchDeadlineMs);
-      items.push(resItem);
-    } catch (_) {
-      items.push({ status: "gagal", poin: POIN_PER_GAGAL });
-    }
+    const hasilSlot = await selesaikanSlotSampaiBerhasil(prefix, targetCode, batchDeadlineMs);
+    items.push(hasilSlot);
 
-    if (i < processedCount && Date.now() < batchDeadlineMs) {
+    if (i < targetCount && Date.now() < batchDeadlineMs) {
       await sleep(JEDA_ANTAR_PUTARAN_MS);
     }
   }
@@ -335,14 +349,14 @@ async function jalankanBatch(requestedCount, processedCount, prefix, targetCode,
   const totalPoin = items.reduce((sum, it) => sum + it.poin, 0);
 
   return {
-    ok: successCount > 0,
+    ok: successCount === targetCount,
     jobId,
     mode,
     code: targetCode,
     timestamp: startedAt,
     summary: {
-      requestedCount,
-      processedCount,
+      targetCount,
+      completedCount: items.length,
       successCount,
       failedCount,
       totalPoin,
@@ -399,9 +413,8 @@ export default {
     const prefix = rawPrefix.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24) || "user";
 
     if (url.pathname === "/free") {
-      const result = await jalankanBatch(
-        FREE_LOCKED_COUNT,
-        FREE_LOCKED_COUNT,
+      const result = await jalankanBatchTarget(
+        FREE_TARGET_SUCCESS,
         prefix,
         rawCode,
         "free"
@@ -410,10 +423,9 @@ export default {
     }
 
     if (url.pathname === "/pro") {
-      const { requestedCount, processedCount } = normalisasiCountPro(payload.count);
-      const result = await jalankanBatch(
-        requestedCount,
-        processedCount,
+      const targetCount = normalisasiTargetCountPro(payload.count);
+      const result = await jalankanBatchTarget(
+        targetCount,
         prefix,
         rawCode,
         "pro"
