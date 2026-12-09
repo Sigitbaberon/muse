@@ -6,17 +6,17 @@ const FREE_TARGET_SUCCESS = 10;
 const PRO_MIN_COUNT = 1;
 const PRO_MAX_COUNT = 100000;
 const PRO_DEFAULT_COUNT = 10;
-const MAX_PERCOBAAN_PER_SLOT = 15;
-const BATCH_TIME_BUDGET_MS = 105000;
+const MAX_PERCOBAAN_PER_SLOT = 30;
+const BATCH_TIME_BUDGET_MS = 240000;
 
 const POIN_PER_BERHASIL = 100;
 const POIN_PER_GAGAL = 0;
 
-const JEDA_ANTAR_PUTARAN_MS = 1000;
-const JEDA_ULANG_GAGAL_MS = 1200;
-const OTP_MAX_WAIT_MS = 22000;
-const OTP_INTERVAL_MS = 2000;
-const FETCH_TIMEOUT_MS = 6000;
+const JEDA_ANTAR_PUTARAN_MS = 500;
+const JEDA_ULANG_GAGAL_MS = 600;
+const OTP_MAX_WAIT_MS = 16000;
+const OTP_INTERVAL_MS = 1500;
+const FETCH_TIMEOUT_MS = 5500;
 
 const BASE_HEADERS = {
   "User-Agent": "Mozilla/5.0 (Android 15; Mobile; rv:160.0) Gecko/160.0 Firefox/160.0",
@@ -76,7 +76,7 @@ function findField(obj, keys) {
   return null;
 }
 
-async function fetchWithRetry(url, options = {}, maxRetry = 1, baseDelayMs = 700, timeoutMs = FETCH_TIMEOUT_MS) {
+async function fetchWithRetry(url, options = {}, maxRetry = 1, baseDelayMs = 500, timeoutMs = FETCH_TIMEOUT_MS) {
   for (let attempt = 1; attempt <= maxRetry; attempt++) {
     try {
       const res = await fetch(url, {
@@ -113,8 +113,8 @@ async function buatEmailGuerrilla() {
       },
     },
     1,
-    600,
-    5000
+    400,
+    4500
   );
 
   const email = res.data?.email_addr;
@@ -151,8 +151,8 @@ async function tungguOtpGuerrilla(sidToken, deadlineMs) {
         },
       },
       1,
-      500,
-      4200
+      400,
+      3800
     );
 
     const list = Array.isArray(listRes.data?.list) ? listRes.data.list : [];
@@ -167,8 +167,8 @@ async function tungguOtpGuerrilla(sidToken, deadlineMs) {
           },
         },
         1,
-        500,
-        4200
+        400,
+        3800
       );
       if (detailRes.status === 200 && detailRes.data) {
         const combined = `${detailRes.data.mail_subject || ""} ${detailRes.data.mail_body || ""}`;
@@ -197,8 +197,8 @@ async function cobaSatuKali(prefix, targetCode, batchDeadlineMs) {
       body: JSON.stringify({}),
     },
     1,
-    500,
-    4500
+    400,
+    4000
   );
 
   let inviteToken = null;
@@ -211,8 +211,8 @@ async function cobaSatuKali(prefix, targetCode, batchDeadlineMs) {
         body: JSON.stringify({ code: targetCode }),
       },
       1,
-      500,
-      4500
+      400,
+      4000
     );
     inviteToken = findField(refRes.data, [
       "contextToken",
@@ -234,8 +234,8 @@ async function cobaSatuKali(prefix, targetCode, batchDeadlineMs) {
       body: JSON.stringify({ email: mail.email }),
     },
     1,
-    500,
-    5000
+    400,
+    4500
   );
 
   if (startRes.status !== 200) {
@@ -256,8 +256,8 @@ async function cobaSatuKali(prefix, targetCode, batchDeadlineMs) {
       body: JSON.stringify({ email: mail.email, code }),
     },
     1,
-    500,
-    5000
+    400,
+    4500
   );
 
   const ticket = findField(verifyRes.data, [
@@ -286,8 +286,8 @@ async function cobaSatuKali(prefix, targetCode, batchDeadlineMs) {
       body: JSON.stringify(regPayload),
     },
     1,
-    500,
-    5000
+    400,
+    4500
   );
 
   return regRes.status === 200;
